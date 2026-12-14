@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### New
+- `trustframe scan` takes `--checks` (a comma-separated subset of the checks) and `--id-columns` (columns that
+  identify rows, instead of detecting them). A missing or unreadable file now prints a message and exits 2
+  instead of a traceback.
+
+### Fixes
+- `scan` no longer raises `TypeError: unhashable type` on a column of lists or dicts, and reports duplicate column
+  names as a `duplicate_columns` issue instead of raising `AttributeError` while checking the frame.
+- `explain_change` / `explain_series` keep a real category named `(missing)` separate from the group of null values;
+  the two used to merge into one segment with a total that matched neither.
+- `verify_text` no longer counts the parts of dates and times (`2024-11-15`, `15/11/2024`, `10:30`) as unsupported
+  numbers.
+- `cohen_kappa` and `labeler_report` drop items that lack a label from both sides instead of scoring them as
+  disagreements; `labeler_report` reports `n_compared` and `n_unlabelled`.
+- Clear errors for invalid `proportion_ci` success counts, non-positive margins in the sample-size helpers,
+  `bootstrap_ci(n_resamples=0)`, and a tuple of observations passed to `bootstrap_ci`.
+- A single bare column name (`by="region"`, `confounders="age"`, `checks="missing"`, `id_columns="id"`) is accepted
+  wherever a list of names is expected.
+
 ## 0.2.1 (2026-12-14)
 
 ### New
