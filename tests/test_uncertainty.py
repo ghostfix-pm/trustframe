@@ -78,3 +78,34 @@ def test_sample_sizes():
     assert np.isclose(tf.minimum_detectable_effect(n, 0.10), 0.02, atol=0.003)
     with pytest.raises(ValueError):
         tf.sample_size_ab(0.99, 0.05)
+
+
+def test_conformal_warns_when_test_data_differ():
+    rng = np.random.default_rng(2)
+    x = rng.uniform(0, 10, 1000)
+    y = x + rng.normal(0, 1, 1000)
+    with pytest.warns(tf.TrustWarning, match="outside the range"):
+        tf.conformal_regression(y[:500], x[:500], x[500:] * 5)  # predictions far beyond the calibration set
+    trend = np.linspace(1, 10, 500)  # errors grow tenfold across the calibration set
+    with pytest.warns(tf.TrustWarning, match="first half"):
+        tf.conformal_regression(x[:500] + rng.normal(0, 1, 500) * trend, x[:500], x[500:])
+
+
+def test_conformal_quiet_on_exchangeable_data(recwarn):
+    rng = np.random.default_rng(3)
+    x = rng.uniform(0, 10, 2000)
+    y = x + rng.normal(0, 1, 2000)
+    tf.conformal_regression(y[:1000], x[:1000], x[1000:])
+    assert not [w for w in recwarn if issubclass(w.category, tf.TrustWarning)]
+
+
+def test_conformal_relative_keeps_coverage_when_errors_grow_with_level():
+    rng = np.random.default_rng(1)
+    x = rng.uniform(1, 100, 4000)
+    y = x + rng.normal(0, 1, 4000) * 0.2 * x
+    big = x[2000:] > 70
+    lo, hi = tf.conformal_regression(y[:2000], x[:2000], x[2000:], alpha=0.1)
+    plain = np.mean(((y[2000:] >= lo) & (y[2000:] <= hi))[big])
+    lo, hi = tf.conformal_regression(y[:2000], x[:2000], x[2000:], alpha=0.1, relative=True)
+    rel = np.mean(((y[2000:] >= lo) & (y[2000:] <= hi))[big])
+    assert plain < 0.85 and rel >= 0.87

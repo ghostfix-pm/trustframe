@@ -326,16 +326,70 @@ def conformal_regression(
     pred_test: Sequence[float],
     *,
     alpha: float = 0.1,
+    relative: bool = False,
+    warn: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Split-conformal prediction intervals: at least ``1-alpha`` of new points fall inside, for any model.
 
     ``y_cal``/``pred_cal`` come from a calibration set the model was not trained on.
     Returns ``(lower, upper)`` arrays for ``pred_test``.
+
+    The guarantee assumes calibration and test points are exchangeable (drawn the same way). Time series,
+    trends and forecasts of a regime the calibration set never saw break it, and coverage can then fall
+    far short. With ``warn=True`` (default) a :class:`TrustWarning` is raised when the data show signs of
+    this: test predictions outside the calibration range, or calibration errors that grow from the first
+    half of the set to the second.
+
+    ``relative=True`` scales errors by the size of the prediction (interval ``p +/- q*|p|``), which keeps
+    coverage when errors grow with the level, as they usually do for counts, sales and prices.
     """
-    res = np.abs(np.asarray(y_cal, float) - np.asarray(pred_cal, float))
-    q = _conformal_q(res, alpha)
+    yc, pc = np.asarray(y_cal, float), np.asarray(pred_cal, float)
     p = np.asarray(pred_test, float)
+    res = np.abs(yc - pc)
+    if relative:
+        floor = max(float(np.median(np.abs(pc))) * 1e-3, 1e-12)
+        res = res / np.maximum(np.abs(pc), floor)
+    q = _conformal_q(res, alpha)
+    if warn:
+        _warn_exchangeability(res, pc, p)
+    if relative:
+        w = q * np.maximum(np.abs(p), max(float(np.median(np.abs(pc))) * 1e-3, 1e-12))
+        return p - w, p + w
     return p - q, p + q
+
+
+def _warn_exchangeability(res: np.ndarray, pred_cal: np.ndarray, pred_test: np.ndarray) -> None:
+    """Warn when the calibration set does not look like the test set (conformal coverage then breaks)."""
+    import warnings
+
+    from .trace import TrustWarning
+
+    msgs = []
+    if len(pred_cal) >= 10 and len(pred_test):
+        lo, hi = np.min(pred_cal), np.max(pred_cal)
+        span = hi - lo
+        out = np.mean((pred_test < lo - 0.05 * span) | (pred_test > hi + 0.05 * span))
+        if out > 0.1:
+            msgs.append(
+                f"{out:.0%} of test predictions fall outside the range of the calibration predictions "
+                f"[{fmt_num(lo)}, {fmt_num(hi)}], so the calibration errors may not describe them"
+            )
+    n = len(res)
+    if n >= 20:
+        a, b = np.median(res[: n // 2]), np.median(res[n // 2:])
+        if a > 0 and (b / a >= 2 or b / a <= 0.5):
+            msgs.append(
+                f"the typical calibration error changed {b / a:.1f}x from the first half of the calibration set to "
+                "the second; if the rows are in time order, errors are drifting"
+            )
+    if msgs:
+        warnings.warn(
+            "conformal coverage may fall well short of the target: " + "; ".join(msgs)
+            + ". The guarantee needs calibration and test points drawn the same way. Calibrate on data closer to "
+            "the test period, or try relative=True if errors grow with the level.",
+            TrustWarning,
+            stacklevel=3,
+        )
 
 
 def conformal_classification(

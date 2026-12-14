@@ -181,7 +181,12 @@ def _check_sentinels(df, ctx):
                 if len(others) < 10:
                     continue
                 lo, hi = float(others.min()), float(others.max())
-                if v < lo or v > hi:
+                # A placeholder sits clearly apart from the real values: a negative code in a column that is
+                # otherwise never negative, or a gap of more than a tenth of the real range. 99 next to a
+                # maximum of 98 is just the top of the data.
+                gap = lo - v if v < lo else v - hi
+                apart = (v < 0 <= lo) or gap > 0.1 * (hi - lo)
+                if (v < lo or v > hi) and apart:
                     out.append(
                         Issue(
                             "medium",
@@ -623,7 +628,15 @@ def _check_fractional_scale(df, ctx):
         is_int = np.isclose(v, np.round(v))
         int_levels = np.unique(v[is_int])
         frac = 1 - is_int.mean()
-        if is_int.mean() >= 0.3 and len(int_levels) <= 10 and 0.05 <= frac <= 0.95:
+        if not (is_int.mean() >= 0.3 and 0.05 <= frac <= 0.95):
+            continue
+        # A rating or count scale has at least three consecutive whole-number levels (1-3, 0-4, 1-7, 0-10)
+        # and almost every value inside them. Multipliers (1 and 1.12), percentages that happen to hit 0
+        # and 5, and coded midpoints (6, 9, 13, 23) are not scales, so in-between values say nothing there.
+        n_levels = len(int_levels)
+        consecutive = n_levels >= 3 and int_levels[-1] - int_levels[0] + 1 == n_levels and n_levels <= 11
+        inside = np.mean((v >= int_levels[0]) & (v <= int_levels[-1])) >= 0.95 if n_levels else False
+        if consecutive and inside:
             ex = [f"{x:.3f}".rstrip("0").rstrip(".") for x in pd.unique(v[~is_int])[:3]]
             out.append(
                 Issue(
@@ -631,7 +644,7 @@ def _check_fractional_scale(df, ctx):
                     "fractional_scale",
                     c,
                     f"looks like a {len(int_levels)}-level scale {[f'{x:g}' for x in int_levels]} but {frac:.0%} of values "
-                    f"fall between levels (e.g. {ex}); typical of synthetic/oversampled rows (SMOTE) or averaged answers",
+                    f"fall between levels (e.g. {ex}); typical of synthetic/oversampled rows (SMOTE), averaged answers, or values recorded at mixed precision",
                     {"fractional_share": float(frac), "levels": int_levels.tolist()},
                 )
             )
@@ -650,6 +663,84 @@ def _check_fractional_scale(df, ctx):
     return out
 
 
+_WHOLE_WORDS = {"total", "gross", "overall", "all", "cumulative", "sum"}
+# Qualifiers that make a column a subset of an unqualified or "total" column with the same measure.
+_PART_WORDS = {
+    "completed", "complete", "cancelled", "canceled", "refunded", "returned", "failed", "successful", "success",
+    "paid", "unpaid", "approved", "rejected", "declined", "pending", "delivered", "shipped", "fulfilled",
+    "converted", "active", "inactive", "churned", "retained", "valid", "invalid", "missing", "defective",
+    "damaged", "net", "used", "unused", "won", "lost", "closed", "open", "resolved", "unresolved",
+}
+# Words that mean the column is not a count or amount of the same thing, so it cannot be a part.
+_NOT_AMOUNT = {
+    "pct", "percent", "percentage", "rate", "ratio", "share", "avg", "average", "mean", "median", "per", "index",
+    "score", "factor", "multiplier", "rank", "max", "min", "growth", "change", "diff", "delta", "id", "code",
+    "date", "year", "month", "day", "target", "expected", "forecast", "predicted", "estimated", "potential", "lag",
+}
+_FILLER = {"of", "the", "a", "an", "and", "in", "usd", "eur", "gbp", "amount", "value", "number", "num", "no", "n"}
+
+
+def _name_tokens(name) -> list:
+    words = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(name)).lower()
+    out = []
+    for w in re.split(r"[^a-z0-9]+", words):
+        if not w:
+            continue
+        if len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
+            w = w[:-1]  # units -> unit, preorders -> preorder
+        out.append(w)
+    return out
+
+
+def _check_part_whole(df, ctx):
+    """A completed, cancelled or refunded amount cannot exceed the total it is part of."""
+    num = [c for c in df.columns if _is_numeric(df[c]) and c not in ctx["id_cols"] and c != ctx["target"]]
+    toks = {c: _name_tokens(c) for c in num}
+    wholes, parts = {}, {}
+    for c, t in toks.items():
+        ts = set(t)
+        if not t or ts & _NOT_AMOUNT:
+            continue
+        q = ts & _PART_WORDS
+        if q and not ts & _WHOLE_WORDS:
+            measure = ts - _PART_WORDS - _FILLER
+            if measure:
+                parts[c] = measure
+        elif not q:
+            wholes[c] = (ts - _WHOLE_WORDS - _FILLER, bool(ts & _WHOLE_WORDS))
+    out = []
+    for p, pm in parts.items():
+        # The whole is the column whose measure the part's measure falls under: "Total_Preorder_Units" for
+        # "Cancelled_Units", or plain "units" for "cancelled_units". Prefer the closest (fewest extra words).
+        cands = [(len(wm - pm), w) for w, (wm, is_total) in wholes.items() if (is_total and pm <= wm) or pm == wm]
+        if not cands:
+            continue
+        _, w = min(cands, key=lambda x: (x[0], str(x[1])))
+        a, b = df[p].astype(float), df[w].astype(float)
+        ok = a.notna() & b.notna()
+        if ok.sum() < 5:
+            continue
+        over = ok & (a > b + 1e-9 * b.abs().clip(lower=1))
+        n_over = int(over.sum())
+        if not n_over:
+            continue
+        share = n_over / int(ok.sum())
+        ratio = float((a[over] / b[over].where(b[over] > 0)).median()) if (b[over] > 0).any() else float("nan")
+        ex = df.loc[over, [p, w]].head(1).iloc[0]
+        how = f"; typically {ratio:,.3g}x the total" if np.isfinite(ratio) and ratio >= 1.5 else ""
+        out.append(
+            Issue(
+                "high" if share >= 0.05 else "medium",
+                "part_exceeds_whole",
+                p,
+                f"'{p}' is larger than '{w}' in {n_over:,} of {int(ok.sum()):,} rows ({share:.0%}){how}, e.g. "
+                f"{ex[p]:,.6g} vs {ex[w]:,.6g}; a part cannot exceed its total, so one of the columns is wrong",
+                {"whole": w, "rows": n_over, "share": share, "median_ratio": ratio},
+            )
+        )
+    return out
+
+
 CHECKS = {
     "missing": _check_missing,
     "constant": _check_constant,
@@ -658,6 +749,7 @@ CHECKS = {
     "duplicates": _check_duplicates,
     "sign": _check_sign_and_extremes,
     "fractional_scale": _check_fractional_scale,
+    "part_whole": _check_part_whole,
     "unit_change": _check_unit_shift,
     "leakage": _check_leakage,
 }
