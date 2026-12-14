@@ -296,3 +296,17 @@ def test_drilldown_into_the_null_group():
     exp = tf.explain_change(df, "revenue", by=["region", "channel"], period_col="q", before="Q1", after="Q2")
     assert [(s["dimension"], s["segment"]) for s in exp.path] == [("region", "(missing)"), ("channel", "organic")]
     assert exp.path[0]["contribution"] == 40 and exp.path[1]["contribution"] == 30
+
+
+def test_bare_string_for_by_in_explain_series():
+    rng = np.random.default_rng(0)
+    n = 120
+    df = pd.DataFrame(
+        {
+            "day": pd.date_range("2024-01-01", periods=n, freq="D"),
+            "region": rng.choice(["EU", "US"], n),
+            "revenue": np.where(rng.random(n) < 0.5, 100.0, 120.0),
+        }
+    )
+    res = tf.explain_series(df, "revenue", by="region", time_col="day")
+    assert res.overall is not None and set(res.overall.segments["dimension"]) == {"region"}

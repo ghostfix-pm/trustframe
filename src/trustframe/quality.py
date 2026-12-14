@@ -19,7 +19,7 @@ from typing import Iterable, Optional
 import numpy as np
 import pandas as pd
 
-from ._util import auc_score, spearman
+from ._util import as_list, auc_score, spearman
 
 __all__ = ["scan", "QualityReport", "Issue", "CHECKS"]
 
@@ -798,7 +798,7 @@ def scan(
     if not isinstance(df, pd.DataFrame):
         df = pd.DataFrame(df)
     n_cols = df.shape[1]
-    names = list(checks) if checks is not None else list(CHECKS)
+    names = as_list(checks) if checks is not None else list(CHECKS)
     unknown = set(names) - set(CHECKS)
     if unknown:
         raise ValueError(f"unknown checks {sorted(unknown)}; choose from {sorted(CHECKS)}")
@@ -823,7 +823,7 @@ def scan(
     ctx = {
         "target": target,
         "time_col": time_col,
-        "id_cols": list(id_columns) if id_columns is not None else [c for c in _id_like(df) if c not in (target, time_col)],
+        "id_cols": as_list(id_columns) if id_columns is not None else [c for c in _id_like(df) if c not in (target, time_col)],
     }
     for name in names:
         issues.extend(CHECKS[name](df, ctx))

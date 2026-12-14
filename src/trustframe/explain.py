@@ -22,7 +22,7 @@ from typing import Any, Callable, Optional, Sequence, Union
 import numpy as np
 import pandas as pd
 
-from ._util import fmt_num, fmt_pct
+from ._util import as_list, fmt_num, fmt_pct
 
 __all__ = ["explain_change", "ChangeExplanation", "explain_series", "SeriesExplanation"]
 
@@ -351,7 +351,7 @@ def explain_change(
     name:
         How to call the metric in the summary, e.g. ``"obesity rate"`` or ``"revenue"``.
     """
-    by = list(by)
+    by = as_list(by)
     missing = [c for c in [period_col, *by] if c not in df.columns]
     if missing:
         raise KeyError(f"columns not found: {missing}")
@@ -627,7 +627,7 @@ def explain_series(
         several weeks that no single step reveals). ``"auto"`` uses an eighth of the series,
         between 3 and 13 periods.
     """
-    by = list(by)
+    by = as_list(by)
     missing = [c for c in [time_col, *by] if c not in df.columns]
     if missing:
         raise KeyError(f"columns not found: {missing}")

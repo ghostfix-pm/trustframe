@@ -214,3 +214,28 @@ def test_scan_reports_duplicate_column_names():
     assert len(hits) == 1 and "amount" in hits[0].message
     assert rep.n_cols == 3  # the count reflects the frame as given
     assert any(i.kind == "constant" for i in tf.scan(pd.concat([df, df[["amount"]]], axis=1).assign(region="x")))
+
+
+def test_bare_string_for_column_arguments():
+    df = pd.DataFrame(
+        {
+            "q": ["Q1", "Q1", "Q2", "Q2"],
+            "region": ["A", "B", "A", "B"],
+            "revenue": [1.0, 2.0, 3.0, 4.0],
+        }
+    )
+    # a single name where a list is expected used to be read letter by letter
+    exp = tf.explain_change(df, "revenue", by="region", period_col="q", before="Q1", after="Q2")
+    assert exp.segments["segment"].tolist() == ["A", "B"]
+    assert tf.scan(df, checks="missing").issues == []  # used to fail on checks ['m', 'i', 's', ...]
+    rng = np.random.default_rng(0)
+    n = 100
+    leaky = pd.DataFrame(
+        {
+            "customer": [f"c{i}" for i in range(n)],
+            "churned": (rng.random(n) < 0.5).astype(int),
+            "spend": rng.normal(size=n),
+        }
+    )
+    rep = tf.scan(leaky, target="churned", checks="leakage", id_columns="customer")
+    assert [i.column for i in rep.by_kind("id_column")] == ["customer"]

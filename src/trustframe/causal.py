@@ -22,7 +22,7 @@ from typing import Optional, Sequence
 import numpy as np
 import pandas as pd
 
-from ._util import fmt_num, fmt_p, p_two_sided, z_value
+from ._util import as_list, fmt_num, fmt_p, p_two_sided, z_value
 
 __all__ = [
     "estimate_effect",
@@ -219,7 +219,7 @@ def estimate_effect(
     see whether they agree. Categorical confounders are one-hot encoded; rows with
     missing values in any used column are dropped (and counted in the warnings).
     """
-    confounders = list(confounders)
+    confounders = as_list(confounders)
     cols = [treatment, outcome, *confounders]
     missing = [c for c in cols if c not in df.columns]
     if missing:
@@ -399,7 +399,7 @@ def diff_in_diff(
     standard errors by unit (recommended for panel data) and ``time`` to test
     whether the groups were already trending apart before the change.
     """
-    covariates = list(covariates)
+    covariates = as_list(covariates)
     cols = [outcome, treated, post, *covariates] + [c for c in (unit, time) if c]
     missing = [c for c in cols if c not in df.columns]
     if missing:
@@ -499,7 +499,7 @@ def placebo_test(
 
     If the real effect is not larger than most placebo effects, the estimate may be noise.
     """
-    confounders = list(confounders)
+    confounders = as_list(confounders)
     data = df[[treatment, outcome, *confounders]].dropna()
     t = _binary(data[treatment], treatment)
     y = data[outcome].to_numpy(dtype=float)

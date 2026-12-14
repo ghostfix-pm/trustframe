@@ -97,3 +97,8 @@ def test_no_overlap_warns():
     y = t + x + rng.normal(size=n)
     res = tf.estimate_effect(pd.DataFrame({"t": t, "y": y, "x": x}), "t", "y", ["x"])
     assert any("overlap" in w or "weight" in w for w in res.warnings), res.warnings
+
+
+def test_bare_string_for_confounders(confounded):
+    res = tf.estimate_effect(confounded, "t", "y", confounders="age")  # used to raise KeyError ['a', 'g', 'e']
+    assert res.confounders == ["age"] and len(res.balance) == 1
