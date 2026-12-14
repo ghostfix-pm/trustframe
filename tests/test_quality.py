@@ -125,3 +125,62 @@ def test_multiclass_leakage_and_synthetic_rows():
     assert "BMI" in leak and "noise" not in leak
     assert {"veg", "water"} <= set(rep.columns("fractional_scale"))
     assert rep.by_kind("synthetic_rows")
+
+
+def test_placeholder_needs_a_gap_from_real_values():
+    rng = np.random.default_rng(3)
+    n = 400
+    pct = np.r_[rng.integers(20, 99, n - 30), np.full(30, 99)]  # 99 is just the top of a 20-99 range
+    scale = np.r_[rng.integers(1, 6, n - 30), np.full(30, 99)]  # 99 on a 1-5 scale is a code
+    counts = np.r_[rng.integers(0, 100, n - 30), np.full(30, -1)]  # -1 in a never-negative column
+    rep = tf.scan(pd.DataFrame({"pct": pct, "scale": scale, "counts": counts}))
+    assert set(rep.columns("placeholder")) == {"scale", "counts"}
+
+
+def test_fractional_scale_ignores_multipliers_shares_and_codes():
+    rng = np.random.default_rng(4)
+    n = 600
+    df = pd.DataFrame(
+        {
+            "weekend_factor": np.where(rng.random(n) < 0.3, 1.12, 1.0),  # a multiplier: 1 or 1.12
+            "share_pct": np.where(rng.random(n) < 0.3, rng.choice([0.0, 5.0], n), rng.uniform(0, 40, n).round(2)),
+            "yrs_married": rng.choice([0.5, 2.5, 6.0, 9.0, 13.0, 23.0], n),  # coded midpoints
+            "used_coupon": np.where(rng.random(n) < 0.9, rng.integers(0, 2, n), rng.uniform(0, 1, n)),  # 2 levels
+            "log_spend": np.where(rng.random(n) < 0.4, 0.0, rng.uniform(1, 9, n)),
+        }
+    )
+    rep = tf.scan(df)
+    assert not rep.by_kind("fractional_scale") and not rep.by_kind("synthetic_rows")
+
+
+def test_part_exceeds_whole():
+    rng = np.random.default_rng(5)
+    n = 300
+    total = rng.integers(50, 500, n)
+    completed = (total * rng.uniform(0.6, 0.95, n)).round()
+    df = pd.DataFrame(
+        {
+            "Total_Orders": total,
+            "Completed_Orders": completed,
+            "CancelledOrders": total - completed,
+            "gross_revenue_usd": total * 60.0,
+            "net_revenue_usd": total * 52.0,
+            "units": total * 2,
+            "units_target": total * 3,  # a target, not a part: may exceed units
+            "avg_order_value": rng.uniform(100, 900, n),  # not an amount of the same thing
+            "price": rng.uniform(10, 20, n),
+            "max_price": rng.uniform(20, 30, n),
+        }
+    )
+    assert not tf.scan(df).by_kind("part_exceeds_whole")  # clean data stays quiet
+
+    bad = df.copy()
+    bad.loc[:2, "Completed_Orders"] = bad.loc[:2, "Total_Orders"] * 40  # three rows typed in the wrong unit
+    issues = tf.scan(bad).by_kind("part_exceeds_whole")
+    assert [i.column for i in issues] == ["Completed_Orders"]
+    assert issues[0].details["whole"] == "Total_Orders" and issues[0].details["rows"] == 3
+    assert issues[0].severity == "medium"
+
+    bad.loc[:, "net_revenue_usd"] = bad["gross_revenue_usd"] * 1.5  # every row: probably swapped columns
+    hit = {i.column: i for i in tf.scan(bad).by_kind("part_exceeds_whole")}
+    assert hit["net_revenue_usd"].severity == "high" and hit["net_revenue_usd"].details["whole"] == "gross_revenue_usd"

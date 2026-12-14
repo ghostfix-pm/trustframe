@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### New
+- **Part vs. whole check** in `scan` (`part_exceeds_whole`): flags rows where a completed, cancelled, refunded, net or
+  other subset amount is larger than the total it belongs to. Columns are paired by name (`Cancelled_Units` with
+  `Total_Preorder_Units`, `net_revenue` with `gross_revenue`); rates, averages, targets and limits are never paired.
+- **Proportional drivers** in `explain_change` and `explain_series`: each segment's share of the change is compared with
+  its share of the volume.
+  - When every segment moved in proportion to its size, the summary says the change is broad-based instead of naming
+    the biggest segment as the driver.
+  - Drill-downs skip dimensions that moved evenly.
+  - New `ChangeExplanation.broad_based` and `.standout()`; segment tables gain `share_of_volume` and `excess`; events
+    gain `broad_based`.
+- **`conformal_regression`** warns (`TrustWarning`) when its coverage guarantee is unlikely to hold: test predictions
+  outside the calibration range, or calibration errors drifting across the set. New `relative=True` scales intervals
+  with the prediction, for errors that grow with the level.
+
+### Fixes
+- `fractional_scale` / `synthetic_rows` no longer fire on multipliers (1 and 1.12), percentages that happen to hit
+  whole numbers, coded midpoints or 0/1 flags. A scale now needs at least three consecutive whole-number levels with
+  nearly every value inside them. On 56 public datasets this removed 19 false alarms and kept every real one.
+- `placeholder` no longer flags a code such as 99 that sits right next to the real values (a 20-98 range). It must be
+  clearly apart from them, or negative in a column that is otherwise never negative.
+
 ## 0.2.0 (2026-12-07)
 
 ### New

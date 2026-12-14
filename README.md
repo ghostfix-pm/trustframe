@@ -80,7 +80,7 @@ QualityReport: 600 rows x 7 columns, 4 issue(s) (2 high, 1 medium, 1 low)
   LOW    id_column    [customer_id] looks like an identifier; exclude it from model features
 ```
 
-Checks include leakage (by value and by missingness), placeholder numbers, strings and dates, numbers stored as text, unit changes over time, exact duplicates, duplicates hidden by an ID column or by case/whitespace, heavy missingness and constant columns. From the shell:
+Checks include leakage (by value and by missingness), placeholder numbers, strings and dates, numbers stored as text, unit changes over time, parts larger than their totals (cancelled > total orders), synthetic in-between values on rating scales, exact duplicates, duplicates hidden by an ID column or by case/whitespace, heavy missingness and constant columns. From the shell:
 
 ```bash
 trustframe scan data.csv --target churned --time signup_date --fail-on high

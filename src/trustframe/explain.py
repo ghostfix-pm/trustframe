@@ -138,6 +138,24 @@ class ChangeExplanation:
     def to_frame(self) -> pd.DataFrame:
         return self.segments.copy()
 
+    def standout(self) -> Optional[pd.Series]:
+        """The segment that moved most out of proportion to its size, in the direction of the change, from a
+        dimension that did not move evenly. None when the change is broad-based."""
+        d = self.delta
+        if not d or self.segments.empty or "excess" not in self.segments or self.broad_based:
+            return None
+        uneven = set(self.dimensions.loc[~(self.dimensions["unevenness"] < _BROAD), "dimension"])
+        cand = self.segments[self.segments["dimension"].isin(uneven) & (np.sign(self.segments["contribution"]) == np.sign(d))]
+        if cand.empty:
+            return None
+        return cand.loc[(cand["excess"] * np.sign(d)).idxmax()]
+
+    @property
+    def broad_based(self) -> bool:
+        """True when every dimension's segments changed roughly in proportion to their size."""
+        u = self.dimensions["unevenness"] if "unevenness" in self.dimensions else pd.Series(dtype=float)
+        return bool(len(u) and u.notna().all() and (u < _BROAD).all())
+
     def summary(self) -> str:
         d = self.delta
         if self.baseline:
@@ -153,12 +171,31 @@ class ChangeExplanation:
         if d == 0 or self.segments.empty:
             return lines[0]
         same = self.segments[np.sign(self.segments["contribution"]) == np.sign(d)]
+        vol = "share_of_volume" in self.segments
+        if self.broad_based:
+            r = same.iloc[0] if not same.empty else self.segments.iloc[0]
+            dims = ", ".join(str(x) for x in self.dimensions["dimension"])
+            lines.append(
+                f"Broad-based: every segment of {dims} moved roughly in proportion to its size, so no single segment "
+                f"drove it. The largest, {r['dimension']} = {r['segment']}, gave {fmt_pct(r['share_of_change'])} of the "
+                f"change from {fmt_pct(r['share_of_volume'])} of the volume."
+            )
+            return "\n".join(lines)
         if not same.empty:
             r = same.iloc[0]
+            size = f" from {fmt_pct(r['share_of_volume'])} of the volume" if vol and pd.notna(r["share_of_volume"]) else ""
             lines.append(
                 f"Largest driver: {r['dimension']} = {r['segment']}, contributing {fmt_num(r['contribution'], signed=True)} "
-                f"({fmt_pct(r['share_of_change'])} of the change)."
+                f"({fmt_pct(r['share_of_change'])} of the change{size})."
             )
+            if vol:
+                ex = same.reindex((same["excess"] * np.sign(d)).sort_values(ascending=False).index)
+                o = ex.iloc[0]
+                if (o["dimension"], o["segment"]) != (r["dimension"], r["segment"]) and abs(o["excess"]) >= 0.1 * abs(d):
+                    lines.append(
+                        f"  Most out of proportion: {o['dimension']} = {o['segment']} gave {fmt_pct(o['share_of_change'])} "
+                        f"of the change from {fmt_pct(o['share_of_volume'])} of the volume."
+                    )
             if r["share_of_change"] > 1.01:
                 lines.append(
                     f"  That is more than the whole change: other segments moved the opposite way by "
@@ -183,7 +220,7 @@ class ChangeExplanation:
                 f"({fmt_pct(last['share_of_total'])} of the total change)."
             )
         best = self.dimensions.iloc[0] if not self.dimensions.empty else None
-        if best is not None:
+        if best is not None and not ("unevenness" in best and pd.notna(best["unevenness"]) and best["unevenness"] < _BROAD):
             lines.append(
                 f"Most concentrated dimension: {best['dimension']} (top segment explains {fmt_pct(best['top_share'])})."
             )
@@ -192,10 +229,45 @@ class ChangeExplanation:
     __str__ = summary
 
 
+# A dimension is "broad-based" when less than this share of the change would have to move between its
+# segments for every segment to have changed in proportion to its size.
+_BROAD = 0.10
+
+
+def _volume_share(t: pd.DataFrame) -> pd.Series:
+    """Each segment's share of the metric's volume, averaged over the two periods."""
+    if "weight_before" in t:
+        return ((t["weight_before"].fillna(0) + t["weight_after"].fillna(0)) / 2).astype(float)
+    out = pd.Series(0.0, index=t.index)
+    n = 0
+    for c in ("before", "after"):
+        tot = float(t[c].fillna(0).sum())
+        if tot > 0:
+            out = out + t[c].fillna(0).clip(lower=0) / tot
+            n += 1
+    return out / n if n else pd.Series(np.nan, index=t.index)
+
+
+def _with_proportional(t: pd.DataFrame, delta: float) -> pd.DataFrame:
+    """Add what each segment would contribute if every segment changed in proportion to its size, and
+    the excess beyond that. A big segment contributing a big share is expected; the excess is the news."""
+    t = t.copy()
+    t["share_of_volume"] = _volume_share(t)
+    t["excess"] = t["contribution"] - delta * t["share_of_volume"]
+    return t
+
+
+def _unevenness(t: pd.DataFrame, delta: float) -> float:
+    """Share of the change that is not explained by proportional growth (0 = perfectly proportional)."""
+    if not delta or t["share_of_volume"].isna().all():
+        return float("nan")
+    return float(t["excess"].abs().sum() / (2 * abs(delta)))
+
+
 def _rank_segments(tables: dict, delta: float) -> tuple[pd.DataFrame, pd.DataFrame]:
     rows, dims = [], []
     for dim, t in tables.items():
-        t = t.reset_index()
+        t = _with_proportional(t, delta).reset_index()
         t.insert(0, "dimension", dim)
         t["share_of_change"] = t["contribution"] / delta if delta else np.nan
         rows.append(t)
@@ -207,6 +279,7 @@ def _rank_segments(tables: dict, delta: float) -> tuple[pd.DataFrame, pd.DataFra
                 "top_segment": t.loc[top_i, "segment"],
                 "top_contribution": float(t.loc[top_i, "contribution"]),
                 "top_share": float(t.loc[top_i, "contribution"] / delta) if delta else np.nan,
+                "unevenness": _unevenness(t, delta),
                 "n_segments": len(t),
             }
         )
@@ -299,10 +372,16 @@ def _explain(d0, d1, by, spec, delta, max_depth, min_share, ref=None, ref_scale=
         best = None
         for dim in remaining:
             t = _contributions(cur0, cur1, dim, spec, cref, ref_scale) if path else tables[dim]
+            t = _with_proportional(t, parent_change)
+            u = _unevenness(t, parent_change)
+            if np.isfinite(u) and u < _BROAD:
+                continue  # every segment of this dimension moved in proportion to its size: nothing to single out
             signed = t["contribution"] * np.sign(parent_change)
             seg = signed.idxmax()
             if best is None or signed[seg] > best[2]:
                 best = (dim, seg, float(signed[seg]), float(t.loc[seg, "contribution"]))
+        if best is None:
+            break
         dim, seg, _, contrib = best
         share_parent = contrib / parent_change
         if share_parent < min_share:
@@ -401,10 +480,15 @@ class SeriesExplanation:
                 + ")."
             )
             drivers = o.segments[np.sign(o.segments["contribution"]) == np.sign(o.delta)] if o.delta else o.segments.iloc[:0]
-            if not drivers.empty:
-                r = drivers.iloc[0]
+            if o.delta and o.broad_based:
+                lines.append("  Spread across every segment in proportion to its size; no single segment drove it.")
+            elif not drivers.empty:
+                r = o.standout()
+                r = drivers.iloc[0] if r is None else r
+                size = (f", {fmt_pct(r['share_of_change'])} of the change from {fmt_pct(r['share_of_volume'])} of the volume"
+                        if "share_of_volume" in r and pd.notna(r["share_of_volume"]) else "")
                 lines.append(
-                    f"  Main driver overall: {r['dimension']} = {r['segment']} ({fmt_num(r['contribution'], signed=True)})."
+                    f"  Main driver overall: {r['dimension']} = {r['segment']} ({fmt_num(r['contribution'], signed=True)}{size})."
                 )
         how = (
             f"compared with the same change one season ({self.season} periods) earlier"
@@ -432,7 +516,9 @@ class SeriesExplanation:
                     f"  {e['period']}  {e['kind']:<10} {fmt_num(e['value'])} vs expected {fmt_num(e['expected'])} "
                     f"({fmt_num(e['unusual_change'], signed=True)})"
                 )
-            if isinstance(e["driver"], str) and e["driver"]:
+            if e.get("broad_based", False):
+                line += "; spread across segments in proportion to their size"
+            elif isinstance(e["driver"], str) and e["driver"]:
                 line += f"; driven by {e['driver']} ({fmt_num(e['driver_contribution'], signed=True)}"
                 line += f", {fmt_pct(e['driver_share'])})" if pd.notna(e["driver_share"]) else ")"
             lines.append(line)
@@ -648,8 +734,11 @@ def explain_series(
         exp = ChangeExplanation(name or spec.name, spec.mode, float(dexp), float(value), segs, dims, path, base)
         details[periods[i]] = exp
         drv = segs[np.sign(segs["contribution"]) == np.sign(ddelta)] if not segs.empty else segs
-        top = drv.iloc[0] if not drv.empty else None
-        driver = " / ".join(f"{q['dimension']}={q['segment']}" for q in path) if path else (
+        top = exp.standout()
+        if top is None and not exp.broad_based:
+            top = drv.iloc[0] if not drv.empty else None
+        broad = exp.broad_based
+        driver = "" if broad else " / ".join(f"{q['dimension']}={q['segment']}" for q in path) if path else (
             f"{top['dimension']}={top['segment']}" if top is not None else ""
         )
         dcontrib = path[-1]["contribution"] if path else (float(top["contribution"]) if top is not None else np.nan)
@@ -665,6 +754,7 @@ def explain_series(
                 "driver": driver,
                 "driver_contribution": float(dcontrib),
                 "driver_share": float(dcontrib / ddelta) if ddelta else np.nan,
+                "broad_based": broad,
             }
         )
 
@@ -817,7 +907,7 @@ def explain_series(
     events = pd.DataFrame(
         rows,
         columns=["period", "kind", "value", "expected", "unusual_change", "z", "lasting", "driver",
-                 "driver_contribution", "driver_share", "window", "end"],
+                 "driver_contribution", "driver_share", "broad_based", "window", "end"],
     )
     events["window"] = events["window"].fillna(1).astype(int) if len(events) else events["window"]
     if not events.empty:

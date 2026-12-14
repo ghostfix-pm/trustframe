@@ -223,3 +223,42 @@ def test_series_plot():
     r = tf.explain_series(_monthly(), "revenue", by=["region"], time_col="date")
     ax = r.plot()
     assert ax.get_ylabel() == "revenue" and len(ax.lines) == 2
+
+
+def _segments(growth, seed=0):
+    rng = np.random.default_rng(seed)
+    rows = []
+    for period in ("before", "after"):
+        for region, size in [("North", 700), ("South", 200), ("West", 100)]:
+            for channel, mult in [("web", 1.3), ("store", 0.7)]:
+                g = growth(region, channel) if period == "after" else 1.0
+                rows.append({"p": period, "region": region, "channel": channel, "rev": size * mult * g * rng.normal(1, 0.01)})
+    return pd.DataFrame(rows)
+
+
+def test_proportional_change_is_broad_based():
+    exp = tf.explain_change(_segments(lambda r, c: 1.2), "rev", by=["region", "channel"], period_col="p", before="before", after="after")
+    assert exp.broad_based and not exp.path and exp.standout() is None
+    assert "Broad-based" in exp.summary() and "Drill-down" not in exp.summary()
+
+
+def test_standout_is_judged_against_size():
+    # The big region grows in line with everything else; the small one is what changed.
+    exp = tf.explain_change(_segments(lambda r, c: 2.0 if r == "West" else 1.1), "rev", by=["region", "channel"],
+                            period_col="p", before="before", after="after")
+    assert not exp.broad_based
+    assert exp.standout()["segment"] == "West"
+    assert "Most out of proportion: region = West" in exp.summary()
+
+
+def test_series_event_driver_ignores_size_only_drivers():
+    rng = np.random.default_rng(1)
+    rows = []
+    for t, day in enumerate(pd.date_range("2024-01-01", periods=60, freq="D")):
+        level = 3.0 if t >= 40 else 1.0  # everything triples at t=40
+        for seg, size in [("big", 70), ("mid", 20), ("small", 10)]:
+            rows.append({"day": day, "seg": seg, "units": size * level * rng.normal(1, 0.02)})
+    ex = tf.explain_series(pd.DataFrame(rows), "units", by=["seg"], time_col="day", season=None)
+    ev = ex.events.iloc[0]
+    assert ev["broad_based"] and ev["driver"] == ""
+    assert "in proportion to their size" in ex.summary()
