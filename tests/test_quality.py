@@ -184,3 +184,33 @@ def test_part_exceeds_whole():
     bad.loc[:, "net_revenue_usd"] = bad["gross_revenue_usd"] * 1.5  # every row: probably swapped columns
     hit = {i.column: i for i in tf.scan(bad).by_kind("part_exceeds_whole")}
     assert hit["net_revenue_usd"].severity == "high" and hit["net_revenue_usd"].details["whole"] == "gross_revenue_usd"
+
+
+def test_scan_survives_nested_columns():
+    rng = np.random.default_rng(0)
+    n = 80
+    spend = rng.normal(50, 5, n)
+    df = pd.DataFrame(
+        {
+            "customer_id": [f"c{i}" for i in range(n)],
+            "tags": [[i % 3, "x"] for i in range(n)],  # lists: unhashable
+            "payload": [{"k": i} for i in range(n)],  # dicts: unhashable
+            "churned": (spend < 50).astype(int),  # spend decides the target
+            "spend": spend,
+        }
+    )
+    rep = tf.scan(df, target="churned")  # used to raise TypeError: unhashable type: 'list'
+    assert isinstance(rep, tf.QualityReport) and rep.n_rows == n
+    assert rep.by_kind("leakage")  # the column checks still ran
+    assert [i.column for i in rep.by_kind("leakage")] == ["spend"]
+    assert isinstance(tf.scan(df, target="tags"), tf.QualityReport)  # a nested target is skipped, not fatal
+
+
+def test_scan_reports_duplicate_column_names():
+    df = pd.DataFrame({"amount": [1.0, 2.0, 3.0, 4.0], "region": list("abcd")})
+    repeated = pd.concat([df, df[["amount"]]], axis=1)  # amount, region, amount
+    rep = tf.scan(repeated)  # used to raise AttributeError: 'DataFrame' object has no attribute 'dtype'
+    hits = rep.by_kind("duplicate_columns")
+    assert len(hits) == 1 and "amount" in hits[0].message
+    assert rep.n_cols == 3  # the count reflects the frame as given
+    assert any(i.kind == "constant" for i in tf.scan(pd.concat([df, df[["amount"]]], axis=1).assign(region="x")))
