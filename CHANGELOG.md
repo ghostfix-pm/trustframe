@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 (2026-12-14)
 
 ### New
 - **Part vs. whole check** in `scan` (`part_exceeds_whole`): flags rows where a completed, cancelled, refunded, net or
