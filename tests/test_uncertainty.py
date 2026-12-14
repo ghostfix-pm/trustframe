@@ -109,3 +109,40 @@ def test_conformal_relative_keeps_coverage_when_errors_grow_with_level():
     lo, hi = tf.conformal_regression(y[:2000], x[:2000], x[2000:], alpha=0.1, relative=True)
     rel = np.mean(((y[2000:] >= lo) & (y[2000:] <= hi))[big])
     assert plain < 0.85 and rel >= 0.87
+
+
+def test_missing_labels_are_not_disagreements():
+    assert tf.cohen_kappa([1, 1, 0, 0, np.nan, None], [1, 1, 0, 0, np.nan, None]) == 1.0
+    assert tf.cohen_kappa([1, 0, 1, 0], [1, 0, 1, None]) == 1.0  # only one side missing is dropped too
+
+    rep = tf.labeler_report([1, 1, 0, 0, np.nan], [1, 1, 0, 0, np.nan])
+    assert rep.accuracy.estimate == 1.0 and rep.kappa == 1.0
+    assert rep.n_compared == 4 and rep.n_unlabelled == 1
+    assert "skipped" in str(rep)
+
+    with pytest.raises(ValueError, match="both"):
+        tf.cohen_kappa([1, np.nan], [np.nan, 1])
+    with pytest.raises(ValueError, match="both"):
+        tf.labeler_report([1, None], [None, 1])
+
+
+def test_interval_inputs_are_validated():
+    with pytest.raises(ValueError, match="successes"):
+        tf.proportion_ci(15, 10)
+    with pytest.raises(ValueError, match="successes"):
+        tf.proportion_ci(-1, 10)
+    with pytest.raises(ValueError, match="margin"):
+        tf.sample_size_proportion(0)
+    with pytest.raises(ValueError, match="margin"):
+        tf.sample_size_mean(0, 10)
+    with pytest.raises(ValueError, match="n_resamples"):
+        tf.bootstrap_ci([1, 2, 3], n_resamples=0)
+    with pytest.raises(ValueError, match="mde"):
+        tf.sample_size_ab(0.1, 0)
+    with pytest.raises(ValueError, match="n_per_group"):
+        tf.minimum_detectable_effect(0, 0.1)
+
+
+def test_bootstrap_takes_a_tuple_of_observations():
+    iv = tf.bootstrap_ci((1, 2, 3, 4, 5))  # a plain tuple is data, not paired arrays
+    assert iv.estimate == 3.0 and iv.low <= 3.0 <= iv.high
