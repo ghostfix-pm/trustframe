@@ -121,8 +121,8 @@ def test_multiclass_leakage_and_synthetic_rows():
     df = pd.DataFrame({"Height": height, "Weight": weight, "BMI": bmi, "veg": veg, "water": water,
                        "noise": rng.normal(size=n), "level": cls})
     rep = tf.scan(df, target="level")
-    leak = {i.column for i in rep.by_kind("leakage")}
-    assert "BMI" in leak and "noise" not in leak
+    leak = {i.column: i.severity for i in rep.by_kind("leakage")}
+    assert leak.get("BMI") == "high" and "noise" not in leak
     assert {"veg", "water"} <= set(rep.columns("fractional_scale"))
     assert rep.by_kind("synthetic_rows")
 
@@ -184,6 +184,76 @@ def test_part_exceeds_whole():
     bad.loc[:, "net_revenue_usd"] = bad["gross_revenue_usd"] * 1.5  # every row: probably swapped columns
     hit = {i.column: i for i in tf.scan(bad).by_kind("part_exceeds_whole")}
     assert hit["net_revenue_usd"].severity == "high" and hit["net_revenue_usd"].details["whole"] == "gross_revenue_usd"
+
+
+def test_part_whole_small_table_lists_rows():
+    df = pd.DataFrame({"total_units": [10, 20, 30.0], "cancelled_units": [1, 25, 3]})
+    issues = tf.scan(df, checks=["part_whole"]).issues
+    assert len(issues) == 1 and issues[0].severity == "high"
+    assert "row 1: 25 vs 20" in issues[0].message
+    big = pd.DataFrame({"total_units": [1_811_468] * 6, "cancelled_units": [15_115_761] * 6})
+    msg = tf.scan(big, checks=["part_whole"]).issues[0].message
+    assert "15,115,761" in msg and "e+" not in msg
+
+
+def _unit_frame(kind):
+    rng = np.random.default_rng(1)
+    n = 400
+    step = np.arange(n) >= 186
+    units = rng.poisson(50, n) + 1
+    price = rng.uniform(9, 11, n)
+    df = pd.DataFrame({"day": pd.date_range("2025-01-01", periods=n)})
+    if kind == "volume":
+        u = units * np.where(step, 10, 1)
+        df["units"], df["revenue"] = u, u * price
+    else:
+        df["units"], df["revenue"] = units, units * price * np.where(step, 100, 1)
+    df["month"] = df["day"].dt.month
+    return df
+
+
+def test_unit_change_uses_amount_per_count():
+    cents = tf.scan(_unit_frame("cents"), time_col="day", checks=["unit_change"]).issues
+    assert [(i.column, i.severity) for i in cents] == [("revenue", "high")]
+    assert "ratio of 'revenue' to 'units' jumps" in cents[0].message
+    vol = tf.scan(_unit_frame("volume"), time_col="day", checks=["unit_change"]).issues
+    assert len(vol) == 1 and vol[0].severity == "medium" and "volume really changed" in vol[0].message
+    # a 1-12 month code wrapping from December to January is not a unit change
+    assert all(i.column != "month" for i in cents + vol)
+
+
+def test_leakage_auc_cutoff_spares_strong_real_predictors():
+    rng = np.random.default_rng(0)
+    n = 3000
+    tenure = rng.uniform(0, 60, n)
+    churned = (rng.random(n) < 1 / (1 + np.exp((tenure - 12) / 3))).astype(int)
+    df = pd.DataFrame({"tenure_months": tenure, "churned": churned, "refund_after_cancel": churned + rng.normal(0, 0.01, n)})
+    sev = {i.column: i.severity for i in tf.scan(df, target="churned", checks=["leakage"]).issues}
+    assert sev["tenure_months"] == "medium"  # AUC ~0.98: strong, but not proof of leakage
+    assert sev["refund_after_cancel"] == "high"
+    # the multiclass path (BMI in the obesity data) is unchanged; see test_multiclass_leakage_and_synthetic_rows
+
+
+def test_check_rules_reports_matched_broken_and_unknown():
+    df = pd.DataFrame({
+        "retailer": ["PlayStation Store", "PlayStation Store", "PlayStation Store", "Amazon", "PlayStation Store"],
+        "platform": ["PlayStation 5", "Xbox Series X|S", "PlayStation 5", "Xbox Series X|S", None],
+        "completed": [5, 6, 7, 8, 9], "total": [10, 5, 10, 10, 10],
+    })
+    rep = tf.check_rules(df, [
+        ("retailer == 'PlayStation Store'", "platform == 'PlayStation 5'"),
+        "completed <= total",
+        ("retailer == 'Steam'", "platform == 'PC'"),
+    ])
+    r0, r1, r2 = rep.rules
+    assert (r0["matched"], r0["broken"], r0["unknown"]) == (3, 1, 1)
+    assert (r1["matched"], r1["broken"]) == (5, 1)
+    assert r2["matched"] == 0 and not rep.ok
+    s = rep.summary()
+    assert "checked nothing" in s and "missing value" in s
+    assert list(rep.broken_rows(0).index) == [1]
+    with pytest.raises(ValueError):
+        tf.check_rules(df, ["no_such_column > 1"])
 
 
 def test_scan_survives_nested_columns():

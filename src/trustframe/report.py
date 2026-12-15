@@ -232,6 +232,15 @@ _NUM = re.compile(
     r"(?<![\w.])(?P<neg>[-−])?(?P<cur>[$€£])?(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
     r"(?:\s?(?P<suf>%|percent\b|percentage points?\b|points?\b|pp\b|k\b|K\b|thousand\b|M\b|mn\b|million\b|B\b|bn\b|billion\b))?"
 )
+_DOWN = re.compile(
+    r"\b(fell|fall|falls|falling|drop|drops|dropped|dropping|declin\w*|decreas\w*|down|lower|loss|lost|lose|shr[ai]nk\w*|"
+    r"cut|cuts|reduc\w*|slid|slide|slump\w*|plung\w*|worse|bad|negative|contract\w*|dip|dips|dipped)\b", re.I)
+_UP = re.compile(
+    r"\b(grew|grow|grows|growing|rose|rise|rises|rising|up|increas\w*|gain\w*|higher|jump\w*|climb\w*|improv\w*|"
+    r"surg\w*|soar\w*|expand\w*|positive|added|boost\w*)\b", re.I)
+_SENTENCE_END = re.compile(r"[.!?](?:\s|$)")
+_CLAUSE_SPLIT = re.compile(r"[,;:()\[\]]|\s(?:and|but|while|whereas)\s", re.I)
+_GENERIC_NAME_WORDS = {"rate", "total", "value", "count", "number", "pct", "percent", "share", "avg", "mean", "the", "and", "of"}
 _MULT = {"k": 1e3, "K": 1e3, "thousand": 1e3, "M": 1e6, "mn": 1e6, "million": 1e6, "B": 1e9, "bn": 1e9, "billion": 1e9}
 
 _MONTH = (
@@ -280,20 +289,31 @@ class VerificationResult:
         return [c for c in self.claims if c["supported"]]
 
     @property
+    def approximate(self) -> list:
+        """Supported only at the low precision the text shows ("$1M" for 1.23M): not wrong, but rounded hard."""
+        return [c for c in self.claims if c.get("approximate")]
+
+    @property
     def ok(self) -> bool:
         return not self.unsupported
 
     def summary(self) -> str:
-        head = f"{len(self.claims)} number(s) checked: {len(self.supported)} supported, {len(self.unsupported)} unsupported"
+        n_apx = len(self.approximate)
+        head = (
+            f"{len(self.claims)} number(s) checked: {len(self.supported)} supported"
+            + (f" ({n_apx} only approximately)" if n_apx else "")
+            + f", {len(self.unsupported)} unsupported"
+        )
         lines = [head]
         for c in self.claims:
-            mark = "ok" if c["supported"] else "!!"
+            mark = "~~" if c.get("approximate") else "ok" if c["supported"] else "!!"
             if c["fact"]:
                 detail = (c.get("fact_display") or fmt_num(c["fact_value"])) + (f": {c['fact_source']}" if c.get("fact_source") else "")
                 src = f" = {c['fact']} ({detail})"
             else:
                 src = " (no matching fact)"
-            lines.append(f"  {mark} {c['text']!r}{src}   ...{c['context']}...")
+            note = f" [{c['note']}]" if c.get("note") else ""
+            lines.append(f"  {mark} {c['text']!r}{src}{note}   ...{c['context']}...")
         return "\n".join(lines)
 
     __str__ = summary
@@ -315,6 +335,19 @@ def verify_text(
     matches 1,234,567) and for percentages written for fractions
     (``"12%"`` matches 0.12). Integers that look like years are skipped, and so are the
     parts of dates and times (``2024-11-15``, ``15/11/2024``, ``10:30``).
+
+    Three rules keep a number from matching the wrong fact:
+
+    * **Direction.** "fell", "dropped", "down" and similar words before the number
+      (in the same sentence) let it match a negative value; "grew", "rose", "up"
+      require a positive one; with neither, the sign must match exactly. "grew 12%"
+      no longer passes against a stored -0.12.
+    * **Context.** When the clause around a number names a fact ("churn hit 12%"),
+      only facts named there can support it, so it cannot borrow another metric's 12%.
+      Clauses that name no fact may match any fact.
+    * **Precision.** A match that holds only because the text shows one significant
+      figure ("$1M" for 1.23M) is reported as *approximate*: still supported, but
+      listed separately in the summary and in :attr:`VerificationResult.approximate`.
     """
     if isinstance(facts, Report):
         facts = facts.facts
@@ -324,6 +357,7 @@ def verify_text(
         flist = list(facts)
     ignore = set(float(x) for x in ignore)
     dates = _date_spans(text)
+    name_words = {f.name: _fact_words(f.name) for f in flist}
     claims = []
     for m in _NUM.finditer(text):
         if _inside(m.start(), m.end(), dates):
@@ -347,15 +381,28 @@ def verify_text(
             tol_round_list = [tol_round / 100, tol_round]
         else:
             tol_round_list = [tol_round]
+        sentence, clause, pos = _sentence_and_clause(text, m.start(), m.end())
+        direction = None if m.group("neg") else _direction(sentence, pos)
+        # A shown minus sign is exact. "fell 12%" may be stored as -0.12 or as a positive size of the drop;
+        # "grew 12%" must be positive; with no direction word the sign must match as written.
+        signs = (1,) if m.group("neg") or direction != "down" else (1, -1)
+        named = [f for f in flist if _names_fact(clause, name_words[f.name])]
+        pool = named or flist
         match = None
         matched = (None, None, None)
-        for f in flist:
+        approx = False
+        sig = _sig_digits(raw)
+        for f in pool:
             for fv in f.numbers():
                 for cand, tr in zip(candidates, tol_round_list):
-                    for sign in (1, -1):  # "fell 12%" may be stored as -0.12
-                        if abs(sign * cand - fv) <= max(tr, rtol * abs(fv)) + 1e-12:
+                    for sign in signs:
+                        if direction == "up" and fv < 0:
+                            continue
+                        err = abs(sign * cand - fv)
+                        if err <= max(tr, rtol * abs(fv)) + 1e-12:
                             match = f.name
                             matched = (fv, f.source, f._f(fv))
+                            approx = sig <= 1 and err > rtol * abs(fv) + 1e-12
                             break
                     if match:
                         break
@@ -363,12 +410,24 @@ def verify_text(
                     break
             if match:
                 break
+        note = ""
+        if match is None:
+            others = [f for f in flist if f not in pool] if named else []
+            if any(_matches_any(f, candidates, tol_round_list, (1, -1), rtol) for f in others):
+                note = f"the clause names {', '.join(f.name for f in named)}, but the number belongs to another fact"
+            elif any(_matches_any(f, candidates, tol_round_list, (1, -1), rtol) for f in pool):
+                note = ("the text says it went up, but the fact is negative" if direction == "up"
+                        else "the sign does not match")
+        elif approx:
+            note = f"only at the one significant figure shown; the fact is {matched[2] or fmt_num(matched[0])}"
         start, end = max(0, m.start() - 30), min(len(text), m.end() + 30)
         claims.append(
             {
                 "text": m.group(0).strip(),
                 "value": shown,
                 "supported": match is not None,
+                "approximate": bool(match is not None and approx),
+                "note": note,
                 "fact": match,
                 "fact_value": matched[0],
                 "fact_source": matched[1],
@@ -377,6 +436,74 @@ def verify_text(
             }
         )
     return VerificationResult(claims)
+
+
+def _fact_words(name: str) -> list:
+    words = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(name)).lower()
+    out = []
+    for w in re.split(r"[^a-z0-9]+", words):
+        if len(w) >= 3 and w not in _GENERIC_NAME_WORDS:
+            out.append(w[:-1] if len(w) > 4 and w.endswith("s") else w)
+    return out
+
+
+def _names_fact(clause: str, words: list) -> bool:
+    """True when the clause mentions the fact: a whole word, or a word it starts ("conv" in "conversion")."""
+    if not words:
+        return False
+    low = clause.lower()
+    return any(re.search(rf"\b{re.escape(w)}" + ("" if len(w) >= 4 else r"\b"), low) for w in words)
+
+
+def _sentence_and_clause(text: str, start: int, end: int) -> tuple:
+    """The sentence and clause around a number, and the number's offset inside the sentence."""
+    s0 = 0
+    for mm in _SENTENCE_END.finditer(text, 0, start):
+        s0 = mm.end()
+    mm = _SENTENCE_END.search(text, end)
+    s1 = mm.start() + 1 if mm else len(text)
+    sentence = text[s0:s1]
+    pos = start - s0
+    cuts = [0] + [c.end() for c in _CLAUSE_SPLIT.finditer(sentence)] + [len(sentence)]
+    a = max(c for c in cuts if c <= pos)
+    b = min([c.start() for c in _CLAUSE_SPLIT.finditer(sentence) if c.start() >= pos] + [len(sentence)])
+    # Narrow to the words between this number and its neighbours, so "won 11 of 14 segments" ties
+    # "segments" to 14, not to 11.
+    n_end = pos + (end - start)
+    for mm in _NUM.finditer(sentence, a, b):
+        if mm.end() <= pos:
+            a = max(a, mm.end())
+        elif mm.start() >= n_end:
+            b = min(b, mm.start())
+            break
+    return sentence, sentence[a:b], pos
+
+
+def _direction(sentence: str, pos: int) -> Optional[str]:
+    """Up or down from the nearest direction word before the number in its sentence (or just after it)."""
+    best = None
+    for rx, d in ((_DOWN, "down"), (_UP, "up")):
+        for mm in rx.finditer(sentence):
+            if mm.end() <= pos:
+                dist = pos - mm.end()
+            elif mm.start() >= pos and mm.start() - pos <= 25:
+                dist = mm.start() - pos + 1000  # a word after the number counts only if none comes before
+            else:
+                continue
+            if best is None or dist < best[0]:
+                best = (dist, d)
+    return best[1] if best else None
+
+
+def _sig_digits(raw: str) -> int:
+    digits = raw.replace(",", "").replace(".", "").lstrip("0")
+    if "." not in raw:
+        digits = digits.rstrip("0") or "0"  # "1,000" or "10" shows one significant figure
+    return max(1, len(digits))
+
+
+def _matches_any(f, candidates, tols, signs, rtol) -> bool:
+    return any(abs(sg * c - fv) <= max(t, rtol * abs(fv)) + 1e-12 for fv in f.numbers() for c, t in zip(candidates, tols) for sg in signs)
 
 
 # --------------------------------------------------------------------------- chart lint

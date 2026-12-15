@@ -111,6 +111,41 @@ def test_conformal_relative_keeps_coverage_when_errors_grow_with_level():
     assert plain < 0.85 and rel >= 0.87
 
 
+def test_compare_models_is_paired():
+    rng = np.random.default_rng(0)
+    y = rng.normal(0, 3, 400)
+    hard = rng.normal(0, 3, 400)  # shared row difficulty
+    a = y + hard + rng.normal(0, 0.2, 400)
+    b = y + 1.1 * hard + rng.normal(0, 0.2, 400)
+    ia, ib = tf.metric_ci(y, a, "mae"), tf.metric_ci(y, b, "mae")
+    assert ia.high > ib.low  # separate intervals overlap ...
+    c = tf.compare_models(y, a, b, "mae", names=("small", "big"))
+    assert c.winner == "small" and c.difference.high < 0  # ... the paired difference does not
+    same = tf.compare_models(y, a, a + rng.normal(0, 0.01, 400), "mae")
+    assert same.winner is None and "includes 0" in same.summary()
+    with pytest.raises(ValueError):
+        tf.compare_models(y, a, b, lambda t, p: 0.0)
+
+
+def test_check_coverage_catches_shift_inside_the_range():
+    rng = np.random.default_rng(0)
+    x = rng.uniform(0, 10, 2000)
+    y = x + rng.normal(0, 1, 2000)
+    xt = rng.uniform(0, 10, 2000)
+    yt = xt + rng.normal(0, 4, 2000)  # same range, noisier: no warning is possible before labels arrive
+    import warnings
+
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        lo, hi = tf.conformal_regression(y, x, xt, alpha=0.1)
+    assert not w
+    with pytest.warns(tf.TrustWarning, match="both sides"):
+        iv = tf.check_coverage(yt, lo, hi, target=0.9)
+    assert iv.high < 0.9 and iv.details["n"] == 2000
+    lo2, hi2 = tf.conformal_regression(y, x, x, alpha=0.1, warn=False)
+    assert tf.check_coverage(y, lo2, hi2, target=0.9).contains(0.9)
+
+
 def test_missing_labels_are_not_disagreements():
     assert tf.cohen_kappa([1, 1, 0, 0, np.nan, None], [1, 1, 0, 0, np.nan, None]) == 1.0
     assert tf.cohen_kappa([1, 0, 1, 0], [1, 0, 1, None]) == 1.0  # only one side missing is dropped too
@@ -146,3 +181,17 @@ def test_interval_inputs_are_validated():
 def test_bootstrap_takes_a_tuple_of_observations():
     iv = tf.bootstrap_ci((1, 2, 3, 4, 5))  # a plain tuple is data, not paired arrays
     assert iv.estimate == 3.0 and iv.low <= 3.0 <= iv.high
+
+
+def test_labeler_abstentions_are_reported_not_hidden():
+    # the labeler skips the 2 hard items but gets the other 8 right
+    ref = [1, 0, 1, 0, 1, 0, 1, 0, 1, 1]
+    llm = [1, 0, 1, 0, 1, 0, 1, 0, None, np.nan]
+    rep = tf.labeler_report(ref, llm)
+    assert rep.accuracy.estimate == 1.0  # on the items it answered
+    assert rep.n_abstained == 2 and rep.n_compared == 8
+    assert rep.accuracy_with_abstentions.estimate == 0.8  # abstentions counted as wrong
+    assert "no label for 2 of 10" in str(rep)
+    # a missing reference label is skipped and is not an abstention
+    rep2 = tf.labeler_report([1, 0, None], [1, 0, 1])
+    assert rep2.n_abstained == 0 and rep2.accuracy_with_abstentions is None and rep2.n_unlabelled == 1
