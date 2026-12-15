@@ -97,3 +97,43 @@ def test_no_overlap_warns():
     y = t + x + rng.normal(size=n)
     res = tf.estimate_effect(pd.DataFrame({"t": t, "y": y, "x": x}), "t", "y", ["x"])
     assert any("overlap" in w or "weight" in w for w in res.warnings), res.warnings
+
+
+def _timed(kind, seed=0):
+    rng = np.random.default_rng(seed)
+    n = 600
+    d = pd.date_range("2025-01-01", periods=n)
+    y = 3 * np.arange(n) / n + rng.normal(0, 0.3, n)
+    if kind == "confounded":
+        t = (np.arange(n) > 350).astype(int)
+        t[rng.random(n) < 0.1] ^= 1
+    else:
+        t = rng.integers(0, 2, n)
+        y = y + 0.5 * t
+    return pd.DataFrame({"day": d, "t": t, "y": y, "wk": d.dayofweek})
+
+
+def test_placebo_within_time_blocks_catches_timing():
+    conf = _timed("confounded")
+    assert tf.placebo_test(conf, "t", "y", ["wk"], n_permutations=200).p_value < 0.05  # shuffling is fooled
+    r = tf.placebo_test(conf, "t", "y", ["wk"], n_permutations=200, time_col="day")
+    assert r.p_value > 0.05 and "time trends could explain" in r.summary()
+    ok = tf.placebo_test(_timed("randomized"), "t", "y", ["wk"], n_permutations=200, time_col="day")
+    assert ok.p_value < 0.05
+
+
+def test_estimate_effect_warns_when_treatment_lines_up_with_time():
+    w = " ".join(tf.estimate_effect(_timed("confounded"), "t", "y", ["wk"]).warnings)
+    assert "lines up with time" in w
+    w2 = " ".join(tf.estimate_effect(_timed("randomized"), "t", "y", ["wk"]).warnings)
+    assert "lines up with time" not in w2
+
+
+def test_timing_warning_catches_a_middle_gap():
+    n = 600
+    d = pd.date_range("2025-01-01", periods=n)
+    t = np.ones(n, int)
+    t[250:350] = 0  # off for a stretch in the middle, on before and after
+    rng = np.random.default_rng(1)
+    df = pd.DataFrame({"day": d, "t": t, "y": rng.normal(size=n), "wk": d.dayofweek})
+    assert "lines up with time" in " ".join(tf.estimate_effect(df, "t", "y", ["wk"]).warnings)

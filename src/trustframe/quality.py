@@ -349,6 +349,7 @@ def _check_unit_shift(df, ctx):
     if time_col is None or time_col not in df.columns:
         return out
     order = df[time_col].sort_values(kind="mergesort").index
+    level_pairs = set()
     skip = {time_col, ctx["target"], *ctx["id_cols"]}
     for c in df.columns:
         if c in skip or not _is_numeric(df[c]):
@@ -357,6 +358,9 @@ def _check_unit_shift(df, ctx):
         n = len(s)
         if n < 60:
             continue
+        v = s[c].to_numpy(dtype=float)
+        if s[c].nunique() <= 12 and np.all(v == np.round(v)):
+            continue  # a code such as month or rating, not a measured amount with units
         k = min(20, n // 30)
         vals = np.abs(s[c].to_numpy(dtype=float))
         chunks = np.array_split(np.arange(n), k)
@@ -380,17 +384,87 @@ def _check_unit_shift(df, ctx):
             when = s[time_col].iloc[cut]
             if isinstance(when, pd.Timestamp) and when == when.normalize():
                 when = when.date()
-            out.append(
-                Issue(
-                    "high",
-                    "unit_change",
-                    c,
-                    f"typical magnitude {'jumps' if up else 'drops'} about x{r:.0f} around {when} and stays there; "
-                    "possible unit change (dollars->cents, seconds->ms, thousands->units)",
-                    {"ratio": float(r), "at": when},
+            moved = f"typical magnitude {'jumps' if up else 'drops'} about x{r:.0f} around {when} and stays there"
+            verdict = _per_count_verdict(df, order, s.index[:cut], s.index[cut:], c, r, ctx, skip - {ctx["target"]})
+            if verdict is None:
+                sev, msg = "high", (
+                    f"{moved}; a unit change (dollars->cents, seconds->ms, thousands->units) or a real change in level. "
+                    "No count column to compare against; check which"
                 )
-            )
+            elif verdict[0] == "unit":
+                sev, msg = "high", (
+                    f"{moved}, but '{verdict[1]}' does not, so the ratio of '{c}' to '{verdict[1]}' jumps about x{verdict[2]:.0f}; "
+                    "likely a unit change (dollars->cents, seconds->ms, thousands->units)"
+                )
+            else:
+                if (verdict[1], c) in level_pairs:
+                    continue  # already reported from the other column's side
+                level_pairs.add((c, verdict[1]))
+                sev, msg = "medium", (
+                    f"{moved}, and '{verdict[1]}' moves by the same factor at the same time (x{verdict[3]:.0f}), so "
+                    f"the ratio of '{c}' to '{verdict[1]}' stays level; either volume really changed, or both columns switched units"
+                )
+            out.append(Issue(sev, "unit_change", c, msg, {"ratio": float(r), "at": when, "compared_with": verdict and verdict[1]}))
     return out
+
+
+def _is_count(x: pd.Series) -> bool:
+    """Whole, non-negative numbers with enough distinct values to be a tally (not a flag, month or code)."""
+    v = x.dropna()
+    if len(v) < 30 or not _is_numeric(x) or pd.api.types.is_bool_dtype(x):
+        return False
+    a = v.to_numpy(dtype=float)
+    return bool(np.all(a >= 0) and np.all(a == np.round(a)) and v.nunique() > 12)
+
+
+_COUNT_NAME = re.compile(r"(unit|qty|quantity|count|orders?|txns?|transactions?|items?|visits?|users?|sessions?|volume|n_)", re.I)
+
+
+def _per_count_verdict(df, order, before_ix, after_ix, c, r, ctx, skip):
+    """Compare a jumping column with a count column that tracks it.
+
+    Returns None when no count column tracks it, ("unit", count, per_count_jump, count_jump) when the
+    amount per count jumps (the column changed units), or ("level", ...) when the count jumps by the same
+    factor and the per-count value stays level (real volume change, or both columns switched units).
+    """
+    # An amount is compared with a count (revenue per unit). A count has no count to divide by, so it is
+    # compared with any column that tracks it: if revenue rose 10x with units, units did not change scale.
+    c_is_count = _is_count(df[c])
+    cands = []
+    for k in df.columns:
+        if k == c or k in skip or not _is_numeric(df[k]) or not (_is_count(df[k]) or c_is_count):
+            continue
+        both = df[[c, k]].dropna()
+        if len(both) < 30:
+            continue
+        rho = spearman(both[c].to_numpy(dtype=float), both[k].to_numpy(dtype=float))
+        if not np.isfinite(rho) or rho < 0.3:  # a count that does not rise with the amount says nothing about it
+            continue
+        cands.append((rho + (0.05 if _COUNT_NAME.search(str(k)) else 0.0), k))
+    if not cands:
+        return None
+    _, k = max(cands, key=lambda t: (t[0], str(t[1])))
+
+    def med(ix, col):
+        v = df.loc[ix, col].astype(float)
+        return float(np.nanmedian(v)) if v.notna().any() else float("nan")
+
+    def per(ix):
+        sub = df.loc[ix, [c, k]].astype(float)
+        sub = sub[(sub[k] > 0) & sub[c].notna()]
+        return float(np.median(np.abs(sub[c]) / sub[k])) if len(sub) else float("nan")
+
+    kb, ka = med(before_ix, k), med(after_ix, k)
+    pb, pa = per(before_ix), per(after_ix)
+    if not all(np.isfinite([kb, ka, pb, pa])) or min(kb, ka, pb, pa) <= 0:
+        return None
+    count_jump = max(ka, kb) / min(ka, kb)
+    per_jump = max(pa, pb) / min(pa, pb)
+    if per_jump >= max(3.0, r / 3):
+        return ("unit", k, per_jump, count_jump)
+    if count_jump >= max(3.0, r / 3) and per_jump < 2:
+        return ("level", k, per_jump, count_jump)
+    return None
 
 
 def _oof_target_encode(x: pd.Series, y: np.ndarray, k: int = 5, seed: int = 0) -> np.ndarray:
@@ -540,7 +614,9 @@ def _check_leakage(df, ctx):
             continue
         if math.isnan(s):
             continue
-        if s >= 0.97 or (s >= 0.9 and suspicious_name):
+        # AUC starts at 0.5 for no signal and a real predictor (tenure for churn) can reach 0.98, so a yes/no
+        # target needs 0.99 for HIGH on the score alone. Spearman for numeric targets keeps 0.97.
+        if s >= (0.99 if binary else 0.97) or (s >= 0.9 and suspicious_name):
             sev, why = "high", "almost perfectly predicts"
         elif s >= 0.9:
             sev, why = "medium", "very strongly predicts"
@@ -553,7 +629,8 @@ def _check_leakage(df, ctx):
                 sev,
                 "leakage",
                 c,
-                f"{c!r} {why} {target!r} on its own ({metric} {s:.2f}); check it is known before the outcome",
+                f"{c!r} {why} {target!r} on its own ({metric} {s:.2f}); check it is known before the outcome"
+                + ("; strong predictors that are known in time also trigger this" if sev == "medium" else ""),
                 {"score": s, "via": "value"},
             )
         )
@@ -718,27 +795,44 @@ def _check_part_whole(df, ctx):
         _, w = min(cands, key=lambda x: (x[0], str(x[1])))
         a, b = df[p].astype(float), df[w].astype(float)
         ok = a.notna() & b.notna()
-        if ok.sum() < 5:
+        if not ok.any():
             continue
+        # Relative tolerance: exact counts compare exactly, floats summed in another order do not trip it.
         over = ok & (a > b + 1e-9 * b.abs().clip(lower=1))
         n_over = int(over.sum())
         if not n_over:
             continue
-        share = n_over / int(ok.sum())
+        n_ok = int(ok.sum())
+        share = n_over / n_ok
         ratio = float((a[over] / b[over].where(b[over] > 0)).median()) if (b[over] > 0).any() else float("nan")
-        ex = df.loc[over, [p, w]].head(1).iloc[0]
         how = f"; typically {ratio:,.3g}x the total" if np.isfinite(ratio) and ratio >= 1.5 else ""
+        if n_over <= 2:
+            rows = "; ".join(f"row {i}: {_plain(df.at[i, p])} vs {_plain(df.at[i, w])}" for i in df.index[over])
+            where = f"in {n_over} of {n_ok:,} rows ({rows})"
+        else:
+            ex = df.loc[over, [p, w]].iloc[0]
+            where = f"in {n_over:,} of {n_ok:,} rows ({share:.0%}){how}, e.g. {_plain(ex[p])} vs {_plain(ex[w])}"
         out.append(
             Issue(
-                "high" if share >= 0.05 else "medium",
+                # A part above its whole is impossible, so even one row in a small table is serious.
+                "high" if share >= 0.05 or n_ok < 20 else "medium",
                 "part_exceeds_whole",
                 p,
-                f"'{p}' is larger than '{w}' in {n_over:,} of {int(ok.sum()):,} rows ({share:.0%}){how}, e.g. "
-                f"{ex[p]:,.6g} vs {ex[w]:,.6g}; a part cannot exceed its total, so one of the columns is wrong",
+                f"'{p}' is larger than '{w}' {where}; a part cannot exceed its total, so one of the columns is wrong",
                 {"whole": w, "rows": n_over, "share": share, "median_ratio": ratio},
             )
         )
     return out
+
+
+def _plain(x) -> str:
+    """A number as people write it: 15,115,761 or 0.0325, never 1.51158e+07."""
+    x = float(x)
+    if x == int(x) and abs(x) < 1e15:
+        return f"{int(x):,}"
+    if abs(x) >= 1000:
+        return f"{x:,.1f}"
+    return f"{x:.4g}"
 
 
 CHECKS = {
@@ -768,7 +862,9 @@ def scan(
     Parameters
     ----------
     target:
-        The column you want to predict or explain. Enables leakage checks.
+        The column you want to predict or explain. Enables leakage checks. These score one
+        column at a time: a target that two columns determine together (a ratio, a sum, an
+        XOR) is not caught, and a strong predictor that is known in time can still be flagged.
     time_col:
         A column that orders rows in time. Enables unit-change detection.
     checks:
@@ -794,3 +890,87 @@ def scan(
     for name in names:
         issues.extend(CHECKS[name](df, ctx))
     return QualityReport(issues, len(df), df.shape[1])
+
+
+# --------------------------------------------------------------------------- user-declared rules
+
+
+@dataclass
+class RuleReport:
+    """Result of :func:`check_rules`: one entry per rule, with rows matched, broken and unknown."""
+
+    rules: list
+    _broken: dict = field(default_factory=dict, repr=False)
+
+    @property
+    def ok(self) -> bool:
+        return all(r["broken"] == 0 and r["matched"] > 0 for r in self.rules)
+
+    def broken_rows(self, rule) -> pd.DataFrame:
+        """The rows that break ``rule`` (its text, or its position in the list)."""
+        key = self.rules[rule]["rule"] if isinstance(rule, int) else rule
+        return self._broken[key]
+
+    def summary(self) -> str:
+        lines = [f"RuleReport: {len(self.rules)} user-declared rule(s), "
+                 f"{sum(r['broken'] > 0 for r in self.rules)} broken, {sum(r['matched'] == 0 for r in self.rules)} matched no rows"]
+        for r in self.rules:
+            if r["matched"] == 0:
+                mark, msg = "??", "no row matched the condition, so this rule checked nothing"
+            elif r["broken"]:
+                mark, msg = "!!", f"broken in {r['broken']:,} of {r['matched']:,} matching rows ({r['broken'] / r['matched']:.1%})"
+            else:
+                mark, msg = "ok", f"holds in all {r['matched']:,} matching rows"
+            if r["unknown"]:
+                msg += f"; {r['unknown']:,} more row(s) have a missing value in a column the rule uses and were not checked"
+            lines.append(f"  {mark} {r['rule']}: {msg}")
+        return "\n".join(lines)
+
+    __str__ = summary
+
+
+def check_rules(df: pd.DataFrame, rules) -> RuleReport:
+    """Check rules you declare about how columns relate. Nothing is inferred.
+
+    ``rules`` is a dict ``{condition: requirement}`` ("if the retailer is the
+    PlayStation Store, the platform must be PlayStation 5"), or a list whose items
+    are such ``(condition, requirement)`` pairs or a single requirement string that
+    must hold on every row. Both sides are **pandas expressions** run with
+    ``DataFrame.eval``, so they can use column names, comparisons, ``&``, ``|``,
+    ``~`` and backquoted names with spaces::
+
+        tf.check_rules(df, {
+            "retailer == 'PlayStation Store'": "platform == 'PlayStation 5'",
+            "status == 'refunded'": "refund_amount > 0",
+        })
+        tf.check_rules(df, ["completed <= total"])
+
+    For each rule the report gives how many rows the condition matched (a rule that
+    matches nothing has checked nothing, and is not shown as a pass), how many of
+    those break the requirement, and how many were skipped because a column the rule
+    uses is missing. :meth:`RuleReport.broken_rows` returns the offending rows.
+    """
+    items = list(rules.items()) if isinstance(rules, dict) else [r if isinstance(r, tuple) else (None, r) for r in rules]
+    names = sorted(map(str, df.columns), key=len, reverse=True)
+    out, broken = [], {}
+    for cond, req in items:
+        text = f"if {cond} then {req}" if cond else str(req)
+
+        def ev(expr):
+            try:
+                v = df.eval(expr, engine="python")
+            except Exception as exc:
+                raise ValueError(f"could not evaluate {expr!r} as a pandas expression: {exc}") from exc
+            v = pd.Series(v, index=df.index) if np.ndim(v) == 0 else pd.Series(np.asarray(v), index=df.index)
+            return v
+
+        used = [c for c in names if re.search(rf"(?<![\w`]){re.escape(c)}(?![\w`])|`{re.escape(c)}`", f"{cond or ''} {req}")]
+        unknown = df[used].isna().any(axis=1) if used else pd.Series(False, index=df.index)
+        c = ev(cond).fillna(False).astype(bool) if cond else pd.Series(True, index=df.index)
+        r = ev(req).fillna(False).astype(bool)
+        scope = c & ~unknown
+        bad = scope & ~r
+        broken[text] = df[bad]
+        out.append({"rule": text, "matched": int(scope.sum()), "broken": int(bad.sum()),
+                    "unknown": int((c & unknown).sum() if cond else unknown.sum())})
+    return RuleReport(out, broken)

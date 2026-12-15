@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- `verify_text` no longer passes a number with the wrong sign or for the wrong metric. Direction words decide the sign ("grew 12%" fails against -12%, "fell 12%" passes), a number only matches a fact named in the words around it ("churn hit 12%" cannot borrow growth's 12%), and a match that holds only at one significant figure ("$1M" for 1.23M) is reported separately as approximate. Each miss says why.
+- Part vs. whole check: no minimum row count, so a 3-row summary table is checked too; when only one or two rows break the rule they are listed, and numbers print as 15,115,761 instead of 1.51158e+07.
+- Unit-change check compares an amount with a count that tracks it. If revenue per unit jumps 100x it is a likely unit change (HIGH); if both jump together and the ratio stays level it says either volume really changed or both switched units (MEDIUM). Code columns with 12 or fewer whole values (months, ratings) are skipped.
+- `placebo_test(..., time_col=)` shuffles the treatment only within time blocks, so a treatment that lines up with a trend no longer passes. Without `time_col` the summary says shuffling ignores time.
+- `estimate_effect` warns when treatment lines up with time (AUC of date, or time blocks explaining 80% of who was treated); uses `time_col=` or the frame's only datetime column.
+- Leakage: a yes/no target needs AUC 0.99 (was 0.97) for HIGH on the score alone, so strong real predictors such as tenure for churn show as MEDIUM. Numeric (Spearman) and multiclass cutoffs are unchanged; the docs say the check scores one column at a time.
+
+### Added
+- `compare_models(y, pred_a, pred_b, metric)`: paired bootstrap of the metric difference, with a winner only when the interval excludes 0.
+- `check_rules(df, {condition: requirement})`: user-declared rules run as pandas expressions; reports rows matched, broken and skipped for missing values, and flags rules that matched nothing.
+- `check_coverage(y, lower, upper, target=)`: the coverage intervals actually achieved once outcomes arrive, and whether misses are one-sided. The `conformal_regression` docs now say that no warning does not mean the coverage holds.
+
 ## 0.2.1 (2026-12-14)
 
 ### New

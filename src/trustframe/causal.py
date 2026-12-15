@@ -211,6 +211,7 @@ def estimate_effect(
     *,
     confidence: float = 0.95,
     trim: float = 0.01,
+    time_col: Optional[str] = None,
 ) -> CausalEstimate:
     """Average effect of a binary ``treatment`` on ``outcome``, adjusting for ``confounders``.
 
@@ -218,9 +219,15 @@ def estimate_effect(
     difference, regression adjustment and inverse-propensity weighting so you can
     see whether they agree. Categorical confounders are one-hot encoded; rows with
     missing values in any used column are dropped (and counted in the warnings).
+
+    ``time_col`` (or, if not given, the frame's only datetime column) is used to warn
+    when treatment is concentrated in one stretch of time: then anything else that
+    changed over that time can pass for the effect. Pair it with
+    ``placebo_test(..., time_col=...)``.
     """
     confounders = list(confounders)
     cols = [treatment, outcome, *confounders]
+    tc = time_col if time_col is not None else _only_datetime(df)
     missing = [c for c in cols if c not in df.columns]
     if missing:
         raise KeyError(f"columns not found: {missing}")
@@ -238,6 +245,10 @@ def estimate_effect(
     warns = []
     if dropped:
         warns.append(f"{dropped:,} rows dropped for missing values in {cols}")
+    if tc is not None and tc in df.columns:
+        w = _timing_warning(df.loc[data.index, tc], t)
+        if w:
+            warns.append(w)
 
     # naive
     y1, y0 = y[t == 1], y[t == 0]
@@ -470,18 +481,26 @@ class PlaceboResult:
     actual: float
     placebo_effects: np.ndarray
     p_value: float
+    kind: str = "shuffled"  # "shuffled" labels, or shuffled "within time blocks"
 
     def summary(self) -> str:
         q = np.quantile(np.abs(self.placebo_effects), 0.95)
+        what = "same-timing placebo" if self.kind == "within time blocks" else "shuffled-treatment"
         verdict = (
-            "the real effect stands out from shuffled-treatment noise"
+            f"the real effect stands out from {what} noise"
             if self.p_value < 0.05
-            else "the real effect is NOT distinguishable from shuffled-treatment noise"
+            else f"the real effect is NOT distinguishable from {what} noise"
+            + ("; when the treatment's timing alone gives effects this large, time trends could explain it"
+               if self.kind == "within time blocks" else "")
         )
-        return (
-            f"Placebo test: actual effect {fmt_num(self.actual, signed=True)}; 95% of {len(self.placebo_effects)} placebo "
+        out = (
+            f"Placebo test ({self.kind}): actual effect {fmt_num(self.actual, signed=True)}; 95% of {len(self.placebo_effects)} placebo "
             f"effects are within +/-{fmt_num(q)} (permutation {fmt_p(self.p_value)}); {verdict}."
         )
+        if self.kind == "shuffled":
+            out += (" Shuffling ignores time: if treatment lines up with a period, pass time_col= to shuffle within"
+                    " time blocks instead.")
+        return out
 
     __str__ = summary
 
@@ -494,13 +513,26 @@ def placebo_test(
     *,
     n_permutations: int = 500,
     seed: Optional[int] = 0,
+    time_col: Optional[str] = None,
+    n_blocks: int = 20,
 ) -> PlaceboResult:
-    """Shuffle the treatment labels and re-estimate (regression adjustment) many times.
+    """Re-estimate the effect (regression adjustment) on many fake treatments.
 
-    If the real effect is not larger than most placebo effects, the estimate may be noise.
+    Without ``time_col`` the treatment labels are shuffled at random. That only asks
+    whether the effect beats noise: it cannot notice that treatment lines up with a
+    stretch of time, and then it passes exactly when the causal claim is weakest.
+
+    With ``time_col`` the labels are shuffled only within ``n_blocks`` equal-size
+    stretches of time. Each placebo then has the real treatment's share in every
+    stretch, so it lines up with time trends exactly as much as the real one. If those
+    placebos show effects as large as the real one, timing alone could explain it;
+    when treatment was randomized within dates, the real effect still stands out.
     """
     confounders = list(confounders)
-    data = df[[treatment, outcome, *confounders]].dropna()
+    cols = [treatment, outcome, *confounders] + ([time_col] if time_col and time_col not in confounders else [])
+    data = df[cols].dropna()
+    if time_col:
+        data = data.sort_values(time_col, kind="mergesort")
     t = _binary(data[treatment], treatment)
     y = data[outcome].to_numpy(dtype=float)
     Xc = _design(data, confounders).to_numpy(dtype=float)
@@ -512,6 +544,64 @@ def placebo_test(
 
     actual = coef(t)
     rng = np.random.default_rng(seed)
-    placebo = np.array([coef(rng.permutation(t)) for _ in range(n_permutations)])
+    if time_col:
+        # Shuffle only within time blocks: every placebo keeps the real treatment's share in each stretch of
+        # time, so a trend that lines up with the treatment shows up in the placebos too.
+        n = len(t)
+        q = max(2, min(n_blocks, n // 10))
+        tm = pd.to_datetime(data[time_col], errors="coerce") if not _is_num(data[time_col]) else data[time_col]
+        blocks = pd.qcut(pd.Series(tm.to_numpy()).rank(method="first"), q, labels=False).to_numpy()
+        groups = [np.flatnonzero(blocks == b) for b in np.unique(blocks)]
+
+        def within(tt):
+            out = tt.copy()
+            for g in groups:
+                out[g] = tt[rng.permutation(g)]
+            return out
+
+        placebo = np.array([coef(within(t)) for _ in range(n_permutations)])
+        kind = "within time blocks"
+    else:
+        placebo = np.array([coef(rng.permutation(t)) for _ in range(n_permutations)])
+        kind = "shuffled"
     p = (1 + np.sum(np.abs(placebo) >= abs(actual))) / (n_permutations + 1)
-    return PlaceboResult(actual, placebo, float(p))
+    return PlaceboResult(actual, placebo, float(p), kind)
+
+
+def _is_num(x: pd.Series) -> bool:
+    return pd.api.types.is_numeric_dtype(x) and not pd.api.types.is_bool_dtype(x)
+
+
+def _only_datetime(df: pd.DataFrame) -> Optional[str]:
+    cols = [c for c in df.columns if pd.api.types.is_datetime64_any_dtype(df[c])]
+    return cols[0] if len(cols) == 1 else None
+
+
+def _timing_warning(when: pd.Series, t: np.ndarray) -> Optional[str]:
+    """Warn when time alone separates treated from untreated rows."""
+    w = pd.to_datetime(when, errors="coerce")
+    ok = w.notna().to_numpy()
+    if ok.sum() < 10 or w[ok].nunique() < 3:
+        return None
+    x = w[ok].astype("int64").to_numpy(dtype=float)
+    tt = t[ok]
+    if tt.min() == tt.max():
+        return None
+    from ._util import auc_score
+
+    a = auc_score(x, tt)
+    sep = max(a, 1 - a)
+    # AUC sees only "treated later" or "treated earlier". A treatment switched off for a middle stretch is
+    # caught by how much of who-was-treated twenty equal time blocks explain on their own (eta squared).
+    blocks = pd.qcut(pd.Series(x).rank(method="first"), min(20, max(2, len(x) // 10)), labels=False).to_numpy()
+    means = pd.Series(tt).groupby(blocks).transform("mean").to_numpy()
+    eta2 = float(np.var(means) / np.var(tt)) if np.var(tt) > 0 else 0.0
+    if sep < 0.8 and eta2 < 0.8:
+        return None
+    t1 = w[ok][tt == 1]
+    span = f"{t1.quantile(0.1):%Y-%m-%d} to {t1.quantile(0.9):%Y-%m-%d}"
+    return (
+        f"treatment lines up with time: date alone separates treated from untreated rows (AUC {sep:.2f}, time blocks explain {eta2:.0%}; most treated "
+        f"rows fall {span}), so anything else that changed then can pass for the effect. Run "
+        "placebo_test(..., time_col=...) and consider a design that compares within the same dates"
+    )
