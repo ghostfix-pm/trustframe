@@ -86,3 +86,28 @@ def test_compact_markers_and_match_detail():
     assert "<sup>[1-3]</sup>" in r.render("html")
     v = r.verify("we saw 10 items")
     assert v.claims[0]["fact_value"] == 10 and "table.x" in str(v)
+
+
+def test_verify_direction_words_check_the_sign():
+    facts = {"growth": -0.12}
+    assert not tf.verify_text("Revenue grew 12% this quarter.", facts).ok
+    assert tf.verify_text("Revenue fell 12% this quarter.", facts).ok
+    assert tf.verify_text("Growth was -12%.", facts).ok
+    v = tf.verify_text("Growth was 12%.", facts)
+    assert not v.ok and "sign" in v.claims[0]["note"]
+
+
+def test_verify_number_must_belong_to_the_named_fact():
+    facts = {"growth": -0.12, "churn": 0.05}
+    v = tf.verify_text("Churn hit 12% this quarter.", facts)
+    assert not v.ok and "another fact" in v.claims[0]["note"]
+    assert tf.verify_text("Churn hit 5% while revenue fell 12%.", facts).ok
+    # a name next to one number does not capture the number before it
+    assert tf.verify_text("The neural net won 11 of 14 segments.", {"mlp_wins": 11, "segments": 14}).ok
+
+
+def test_verify_one_significant_figure_is_approximate():
+    v = tf.verify_text("Revenue reached $1M.", {"revenue": 1_230_000})
+    assert v.ok and len(v.approximate) == 1 and "approximately" in v.summary()
+    v2 = tf.verify_text("Revenue reached $1.2M.", {"revenue": 1_230_000})
+    assert v2.ok and not v2.approximate

@@ -174,6 +174,80 @@ def metric_ci(
     return iv
 
 
+_HIGHER_IS_BETTER = {"accuracy": True, "auc": True, "mae": False, "rmse": False}
+
+
+@dataclass
+class ModelComparison:
+    """Paired comparison of two models' metric on the same rows. ``difference`` is A minus B."""
+
+    metric: str
+    a: str
+    b: str
+    score_a: float
+    score_b: float
+    difference: Interval
+    higher_is_better: bool
+
+    @property
+    def winner(self) -> Optional[str]:
+        """The better model when the interval of the difference excludes 0, else None."""
+        d = self.difference
+        if d.low > 0:
+            return self.a if self.higher_is_better else self.b
+        if d.high < 0:
+            return self.b if self.higher_is_better else self.a
+        return None
+
+    def summary(self) -> str:
+        d = self.difference
+        head = (
+            f"{self.metric}: {self.a} {fmt_num(self.score_a)} vs {self.b} {fmt_num(self.score_b)}; "
+            f"difference ({self.a} - {self.b}) {fmt_num(d.estimate, signed=True)} "
+            f"({d.confidence:.0%} CI {fmt_num(d.low, signed=True)} to {fmt_num(d.high, signed=True)}, paired bootstrap)"
+        )
+        if self.winner:
+            return head + f". {self.winner} is better on these rows."
+        return head + ". The interval includes 0: these rows do not show either model is better."
+
+    __str__ = summary
+
+
+def compare_models(
+    y_true: Sequence,
+    pred_a: Sequence,
+    pred_b: Sequence,
+    metric: Union[str, Callable] = "mae",
+    *,
+    names: tuple = ("A", "B"),
+    higher_is_better: Optional[bool] = None,
+    n_resamples: int = 2000,
+    confidence: float = 0.95,
+    seed: Optional[int] = 0,
+) -> ModelComparison:
+    """Is model A really better than model B? A paired bootstrap of the metric difference.
+
+    Both models are scored on the same resampled rows each time, so row-to-row
+    difficulty cancels out. That is what makes this sharper than comparing two
+    separate :func:`metric_ci` intervals, which can overlap even when one model wins
+    on nearly every row. ``higher_is_better`` is inferred for the built-in metrics
+    and needed for a callable.
+    """
+    fn = _METRICS[metric] if isinstance(metric, str) else metric
+    name = metric if isinstance(metric, str) else getattr(metric, "__name__", "metric")
+    if higher_is_better is None:
+        if name not in _HIGHER_IS_BETTER:
+            raise ValueError("pass higher_is_better= for a custom metric")
+        higher_is_better = _HIGHER_IS_BETTER[name]
+    y, a, b = np.asarray(y_true), np.asarray(pred_a), np.asarray(pred_b)
+    if not (len(y) == len(a) == len(b)):
+        raise ValueError("y_true, pred_a and pred_b must have the same length")
+    diff = bootstrap_ci((y, a, b), lambda yy, aa, bb: fn(yy, aa) - fn(yy, bb),
+                        n_resamples=n_resamples, confidence=confidence, seed=seed)
+    diff.method = f"paired bootstrap ({name} difference)"
+    return ModelComparison(name, names[0], names[1], float(fn(y, a)), float(fn(y, b)), diff, bool(higher_is_better))
+
+
 # --------------------------------------------------------------------------- prediction-powered inference
 
 
@@ -340,6 +414,11 @@ def conformal_regression(
     this: test predictions outside the calibration range, or calibration errors that grow from the first
     half of the set to the second.
 
+    **No warning does not mean the coverage holds.** Without test labels some shifts cannot be seen: if
+    the test period is noisier than calibration but its predictions fall in the same range, coverage can
+    drop well below target with no warning. Once the real values arrive, measure the coverage you got
+    with :func:`check_coverage`.
+
     ``relative=True`` scales errors by the size of the prediction (interval ``p +/- q*|p|``), which keeps
     coverage when errors grow with the level, as they usually do for counts, sales and prices.
     """
@@ -356,6 +435,45 @@ def conformal_regression(
         w = q * np.maximum(np.abs(p), max(float(np.median(np.abs(pc))) * 1e-3, 1e-12))
         return p - w, p + w
     return p - q, p + q
+
+
+def check_coverage(
+    y_true: Sequence[float],
+    lower: Sequence[float],
+    upper: Sequence[float],
+    target: Optional[float] = None,
+    *,
+    confidence: float = 0.95,
+) -> Interval:
+    """Share of real values inside their intervals, with a Wilson interval.
+
+    Use it once outcomes arrive for intervals made earlier (``conformal_regression``,
+    a forecast's 80% band). With ``target`` (e.g. 0.9) a :class:`TrustWarning` is
+    raised when the interval for the achieved coverage lies wholly below it.
+    ``details`` holds the counts above and below the interval, which say whether the
+    misses are one-sided (bias) or both (too narrow).
+    """
+    y, lo, hi = (np.asarray(a, float) for a in (y_true, lower, upper))
+    if not (len(y) == len(lo) == len(hi)):
+        raise ValueError("y_true, lower and upper must have the same length")
+    ok = ~(np.isnan(y) | np.isnan(lo) | np.isnan(hi))
+    y, lo, hi = y[ok], lo[ok], hi[ok]
+    inside = (y >= lo) & (y <= hi)
+    iv = proportion_ci(int(inside.sum()), len(y), confidence=confidence)
+    iv.method = "coverage, Wilson"
+    iv.details.update({"n": int(len(y)), "above": int((y > hi).sum()), "below": int((y < lo).sum()), "target": target})
+    if target is not None and iv.high < target:
+        import warnings
+
+        from .trace import TrustWarning
+
+        side = ("mostly above the intervals (forecasts too low)" if iv.details["above"] > 2 * iv.details["below"]
+                else "mostly below the intervals (forecasts too high)" if iv.details["below"] > 2 * iv.details["above"]
+                else "on both sides (intervals too narrow)")
+        warnings.warn(
+            f"coverage {iv.estimate:.0%} ({confidence:.0%} CI {iv.low:.0%} to {iv.high:.0%}) is below the {target:.0%} "
+            f"target; misses are {side}", TrustWarning, stacklevel=2)
+    return iv
 
 
 def _warn_exchangeability(res: np.ndarray, pred_cal: np.ndarray, pred_test: np.ndarray) -> None:

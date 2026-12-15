@@ -74,8 +74,9 @@ print(report)
 QualityReport: 600 rows x 7 columns, 4 issue(s) (2 high, 1 medium, 1 low)
   HIGH   leakage      [cancel_date] whether 'cancel_date' is missing almost determines 'churned' (AUC 1.00);
                       the field is probably filled in only after the outcome
-  HIGH   unit_change  [monthly_spend] typical magnitude jumps about x100 around 2022-10-28 and stays there;
-                      possible unit change (dollars->cents, seconds->ms, thousands->units)
+  HIGH   unit_change  [monthly_spend] typical magnitude jumps about x91 around 2022-10-28 and stays there;
+                      a unit change (dollars->cents, seconds->ms, thousands->units) or a real change in level.
+                      No count column to compare against; check which
   MEDIUM placeholder  [tenure] value -999 appears 30 times (5.0%) outside the range of every other value [1, 59]
   LOW    id_column    [customer_id] looks like an identifier; exclude it from model features
 ```
@@ -147,7 +148,7 @@ This is causal only if:
   ...
 ```
 
-It also reports covariate balance, overlap problems and disagreement between estimators. `tf.diff_in_diff(df, "y", treated="group", post="after_launch", unit="store", time="week")` adds clustered errors and a parallel-trends pre-test. `tf.placebo_test(...)` re-estimates with shuffled treatment.
+It also reports covariate balance, overlap problems and disagreement between estimators. `tf.diff_in_diff(df, "y", treated="group", post="after_launch", unit="store", time="week")` adds clustered errors and a parallel-trends pre-test. `tf.placebo_test(..., time_col="date")` re-estimates with the treatment shuffled within time blocks, so a treatment that lines up with a trend cannot pass.
 
 ## 5. Same answer on every backend: `parity`
 
@@ -168,6 +169,8 @@ res.assert_all_equal()
 ```python
 tf.bootstrap_ci(x, np.median)                       # any statistic
 tf.metric_ci(y_true, y_pred, "auc")                 # model metrics
+tf.compare_models(y, pred_a, pred_b, "mae")         # is A really better than B? (paired)
+tf.check_coverage(y, lower, upper, target=0.9)      # coverage you actually got
 tf.proportion_ci(17, 120)                           # Wilson interval
 
 # 50,000 items labelled by an LLM, 300 also labelled by humans:
